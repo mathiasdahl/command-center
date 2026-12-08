@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local editor overrides (keep .cursor/rules tracked)
+.idea/
+.vscode/
+*.swp
+
+# Secrets / machine-specific config (favorites live in %APPDATA%)
+.env
+.env.*

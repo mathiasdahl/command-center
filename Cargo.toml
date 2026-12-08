@@ -1,0 +1,22 @@
+[package]
+name = "command-center"
+version = "0.1.0"
+edition = "2021"
+description = "Personal command center TUI — launch favorites with fuzzy search"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+nucleo-matcher = "0.3"
+ratatui = "0.29"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+slug = "0.1"
+toml = "0.8"
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies]
+lnk = "0.6"

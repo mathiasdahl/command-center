@@ -1,0 +1,25 @@
+# Copy to %APPDATA%\command-center\favorites.toml or use `command-center add …`
+schema_version = 1
+
+[[favorites]]
+id = "projects"
+label = "Projects"
+description = "Main development workspace"
+keywords = ["dev", "code"]
+kind = "folder"
+path = "C:\\Users\\mathias\\prj"
+
+[[favorites]]
+id = "cursor"
+label = "Cursor"
+description = "Editor"
+kind = "program"
+path = "C:\\Users\\mathias\\AppData\\Local\\Programs\\cursor\\Cursor.exe"
+args = []
+
+[[favorites]]
+id = "rust-book"
+label = "Rust Book"
+description = "The Rust Programming Language"
+kind = "url"
+url = "https://doc.rust-lang.org/book/"

@@ -1,0 +1,17 @@
+---
+description: Require FEATURES.md + README updates for every user-facing change
+alwaysApply: true
+---
+
+# Document features and why
+
+When implementing or changing **command-center** behavior:
+
+1. **Update [docs/FEATURES.md](docs/FEATURES.md)** in the same change set:
+   - **What** users can do
+   - **Why** we built it that way (intent, UX, Windows/terminal constraints)
+   - **How** to use it (keys, CLI, config) at a high level
+2. **Update [README.md](README.md)** if run instructions, CLI examples, or main workflows changed.
+3. Treat missing FEATURES.md updates as **incomplete work** — do not leave features undocumented.
+
+Read [AGENTS.md](AGENTS.md) for project context. Prefer editing FEATURES.md over long duplicate prose in rules or comments.
