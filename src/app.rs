@@ -47,6 +47,7 @@ pub struct App {
     favorites: Vec<Favorite>,
     search_haystack: Vec<String>,
     input: String,
+    input_cursor: usize,
     matches: Vec<fuzzy::MatchResult>,
     selection: usize,
     log: Vec<String>,
@@ -85,6 +86,7 @@ impl App {
             favorites,
             search_haystack,
             input: String::new(),
+            input_cursor: 0,
             matches: vec![],
             selection: 0,
             log: vec![
@@ -204,8 +206,55 @@ impl App {
 
     fn set_input(&mut self, input: String) {
         self.input = input;
+        self.input_cursor = self.input.chars().count();
         self.tab_cycle = 0;
         self.refresh_matches();
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.input_cursor = 0;
+    }
+
+    fn move_input_cursor(&mut self, delta: isize) {
+        let len = self.input.chars().count();
+        let next = self.input_cursor as isize + delta;
+        self.input_cursor = next.clamp(0, len as isize) as usize;
+    }
+
+    fn insert_char_at_cursor(&mut self, c: char) {
+        let byte = char_cursor_byte(&self.input, self.input_cursor);
+        self.input.insert(byte, c);
+        self.input_cursor += 1;
+    }
+
+    fn insert_str_at_cursor(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let byte = char_cursor_byte(&self.input, self.input_cursor);
+        self.input.insert_str(byte, text);
+        self.input_cursor += text.chars().count();
+    }
+
+    fn backspace_at_cursor(&mut self) {
+        if self.input_cursor == 0 {
+            return;
+        }
+        let start = char_cursor_byte(&self.input, self.input_cursor - 1);
+        let end = char_cursor_byte(&self.input, self.input_cursor);
+        self.input.replace_range(start..end, "");
+        self.input_cursor -= 1;
+    }
+
+    fn delete_at_cursor(&mut self) {
+        let len = self.input.chars().count();
+        if self.input_cursor >= len {
+            return;
+        }
+        let start = char_cursor_byte(&self.input, self.input_cursor);
+        let end = char_cursor_byte(&self.input, self.input_cursor + 1);
+        self.input.replace_range(start..end, "");
     }
 
     fn insert_text(&mut self, text: &str) {
@@ -223,9 +272,11 @@ impl App {
             || self.mode == PromptMode::Rename
             || self.mode == PromptMode::EditProgram
         {
-            self.set_input(normalized);
+            self.insert_str_at_cursor(&normalized);
+            self.tab_cycle = 0;
+            self.refresh_matches();
         } else {
-            self.input.push_str(&normalized);
+            self.insert_str_at_cursor(&normalized);
             self.tab_cycle = 0;
             self.refresh_matches();
         }
@@ -240,7 +291,7 @@ impl App {
     fn leave_add_mode(&mut self) {
         self.mode = PromptMode::Launch;
         self.tab_cycle = 0;
-        self.input.clear();
+        self.clear_input();
         self.refresh_matches();
         self.status.clear();
     }
@@ -250,14 +301,14 @@ impl App {
             self.status = "Select a favorite to rename".into();
             return;
         };
-        let favorite = &self.favorites[idx];
-        self.rename_id = Some(favorite.id.clone());
+        let id = self.favorites[idx].id.clone();
+        let label = self.favorites[idx].label.clone();
+        self.rename_id = Some(id.clone());
         self.mode = PromptMode::Rename;
         self.tab_cycle = 0;
-        self.input = favorite.label.clone();
+        self.set_input(label);
         self.status = format!(
-            "Rename id [{}] (unchanged) · Enter saves · Esc cancels",
-            favorite.id
+            "Rename id [{id}] (unchanged) · Enter saves · Esc cancels",
         );
     }
 
@@ -265,7 +316,7 @@ impl App {
         self.mode = PromptMode::Launch;
         self.rename_id = None;
         self.tab_cycle = 0;
-        self.input.clear();
+        self.clear_input();
         self.refresh_matches();
         self.status.clear();
     }
@@ -298,7 +349,7 @@ impl App {
         self.mode = PromptMode::Launch;
         self.edit_program = None;
         self.tab_cycle = 0;
-        self.input.clear();
+        self.clear_input();
         self.refresh_matches();
         self.status.clear();
     }
@@ -312,7 +363,7 @@ impl App {
 
     fn edit_load_input_from_draft(&mut self) {
         if let Some(edit) = &self.edit_program {
-            self.input = edit.draft.field_value(edit.field).to_string();
+            self.set_input(edit.draft.field_value(edit.field).to_string());
         }
     }
 
@@ -334,7 +385,7 @@ impl App {
             return;
         }
         if let Some(completed) = path_complete::tab_complete(&self.input, self.tab_cycle) {
-            self.input = completed;
+            self.set_input(completed);
             self.tab_cycle += 1;
         }
     }
@@ -490,7 +541,7 @@ impl App {
                 self.push_log(&msg);
             }
         }
-        self.input.clear();
+        self.clear_input();
         self.refresh_matches();
     }
 
@@ -519,7 +570,7 @@ impl App {
             }
             ":add" | ":a" => {
                 self.enter_add_mode();
-                self.input.clear();
+                self.clear_input();
                 self.refresh_matches();
                 return;
             }
@@ -536,7 +587,7 @@ impl App {
             }
             _ => self.push_log(&format!("Unknown builtin {cmd} (try :help)")),
         }
-        self.input.clear();
+        self.clear_input();
         self.refresh_matches();
     }
 
@@ -601,16 +652,33 @@ impl App {
                                 } else if self.mode == PromptMode::EditProgram {
                                     self.leave_edit_program_mode();
                                 } else {
-                                    self.input.clear();
+                                    self.clear_input();
                                     self.refresh_matches();
                                     self.status.clear();
                                 }
                             }
                             KeyCode::Enter => self.launch_selected(),
                             KeyCode::Backspace => {
-                                self.input.pop();
+                                self.backspace_at_cursor();
                                 self.tab_cycle = 0;
                                 self.refresh_matches();
+                            }
+                            KeyCode::Delete => {
+                                self.delete_at_cursor();
+                                self.tab_cycle = 0;
+                                self.refresh_matches();
+                            }
+                            KeyCode::Left => {
+                                self.move_input_cursor(-1);
+                            }
+                            KeyCode::Right => {
+                                self.move_input_cursor(1);
+                            }
+                            KeyCode::Home => {
+                                self.input_cursor = 0;
+                            }
+                            KeyCode::End => {
+                                self.input_cursor = self.input.chars().count();
                             }
                             KeyCode::BackTab if self.mode == PromptMode::EditProgram => {
                                 self.edit_advance_field(-1);
@@ -679,7 +747,7 @@ impl App {
                                 self.move_selection(1);
                             }
                             KeyCode::Char(c) => {
-                                self.input.push(c);
+                                self.insert_char_at_cursor(c);
                                 self.tab_cycle = 0;
                                 self.refresh_matches();
                             }
@@ -717,7 +785,7 @@ impl App {
 
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .constraints([Constraint::Percentage(39), Constraint::Percentage(61)])
             .split(chunks[1]);
 
         Self::draw_log(frame, main_chunks[0], &self.log);
@@ -726,6 +794,7 @@ impl App {
             frame,
             chunks[2],
             &self.input,
+            self.input_cursor,
             &self.status,
             self.mode,
         );
@@ -890,7 +959,7 @@ impl App {
     fn draw_rename_preview(&self, frame: &mut Frame, area: Rect) {
         let mut lines = vec![
             Line::from("Edit the display label below. The favorite id stays the same."),
-            Line::from("Enter saves · Esc cancels"),
+            Line::from("←/→ move cursor · Enter saves · Esc cancels"),
         ];
         if let Some(id) = &self.rename_id {
             if let Some(fav) = self.favorites.iter().find(|f| f.id == *id) {
@@ -915,6 +984,7 @@ impl App {
         frame: &mut Frame,
         area: Rect,
         input: &str,
+        input_cursor: usize,
         status: &str,
         mode: PromptMode,
     ) {
@@ -926,15 +996,17 @@ impl App {
             }
             PromptMode::Launch => Span::styled("› ", Style::default().fg(Color::Cyan).bold()),
         };
+        let cursor = input_cursor.min(input.chars().count());
+        let byte = char_cursor_byte(input, cursor);
+        let (before, after) = input.split_at(byte);
+        let cursor_style = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::SLOW_BLINK);
         let prompt_line = Line::from(vec![
             prefix,
-            Span::raw(input),
-            Span::styled(
-                "█",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::SLOW_BLINK),
-            ),
+            Span::raw(before),
+            Span::styled("█", cursor_style),
+            Span::raw(after),
         ]);
         let status_suffix = if status.is_empty() {
             String::new()
@@ -979,6 +1051,17 @@ fn list_item_for(
         Style::default().fg(Color::DarkGray),
     )));
     ListItem::new(lines)
+}
+
+fn char_cursor_byte(s: &str, char_cursor: usize) -> usize {
+    if char_cursor == 0 {
+        0
+    } else {
+        s.char_indices()
+            .nth(char_cursor)
+            .map(|(byte, _)| byte)
+            .unwrap_or(s.len())
+    }
 }
 
 fn highlight_indices(text: &str, indices: &[u32]) -> Line<'static> {
