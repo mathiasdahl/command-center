@@ -8,19 +8,6 @@ pub struct MatchResult {
 }
 
 pub fn fuzzy_match(haystacks: &[String], needle: &str, limit: usize) -> Vec<MatchResult> {
-    if needle.is_empty() {
-        return haystacks
-            .iter()
-            .enumerate()
-            .take(limit)
-            .map(|(index, _)| MatchResult {
-                index,
-                score: 0,
-                indices: vec![],
-            })
-            .collect();
-    }
-
     let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
     let pattern = Pattern::new(
         needle,
@@ -52,4 +39,34 @@ pub fn fuzzy_match(haystacks: &[String], needle: &str, limit: usize) -> Vec<Matc
     scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.index.cmp(&b.index)));
     scored.truncate(limit);
     scored
+}
+
+/// Re-sort fuzzy hits so equally relevant rows prefer higher frecency (tie-breaker).
+pub fn sort_by_frecency(
+    matches: &mut [MatchResult],
+    frecency_for_index: impl Fn(usize) -> f64,
+) {
+    matches.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| {
+                frecency_for_index(b.index)
+                    .partial_cmp(&frecency_for_index(a.index))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.index.cmp(&b.index))
+    });
+}
+
+pub fn matches_from_indices(indices: &[usize], limit: usize) -> Vec<MatchResult> {
+    indices
+        .iter()
+        .copied()
+        .take(limit)
+        .map(|index| MatchResult {
+            index,
+            score: 0,
+            indices: vec![],
+        })
+        .collect()
 }

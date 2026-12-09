@@ -122,6 +122,44 @@ pub fn add_favorite(mut file: FavoritesFile, favorite: Favorite) -> Result<Favor
     Ok(file)
 }
 
+pub fn update_favorite_program(
+    id: &str,
+    label: &str,
+    path: PathBuf,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+) -> Result<()> {
+    let label = label.trim();
+    if label.is_empty() {
+        bail!("label cannot be empty");
+    }
+    let path_config = favorites_path()?;
+    let mut file = load_favorites()?;
+    let Some(slot) = file.favorites.iter_mut().find(|f| f.id == id) else {
+        bail!("no favorite with id {id:?}");
+    };
+    if !matches!(slot.kind, FavoriteKind::Program { .. }) {
+        bail!("favorite {id:?} is not a program");
+    }
+    slot.label = label.to_string();
+    slot.kind = FavoriteKind::Program { path, args, cwd };
+    save_favorites(&path_config, &file)
+}
+
+pub fn set_favorite_label(id: &str, label: &str) -> Result<()> {
+    let label = label.trim();
+    if label.is_empty() {
+        bail!("label cannot be empty");
+    }
+    let path = favorites_path()?;
+    let mut file = load_favorites()?;
+    let Some(slot) = file.favorites.iter_mut().find(|f| f.id == id) else {
+        bail!("no favorite with id {id:?}");
+    };
+    slot.label = label.to_string();
+    save_favorites(&path, &file)
+}
+
 pub fn unique_id(file: &FavoritesFile, label: &str) -> String {
     let base = slug::slugify(label);
     let base = if base.is_empty() {

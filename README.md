@@ -26,6 +26,7 @@ cargo run -- add url https://doc.rust-lang.org/book/
 cargo run -- add url example.com --description "My site" --no-fetch
 
 cargo run -- list
+cargo run -- rename home --label "User profile"
 cargo run -- config-path
 ```
 
@@ -46,14 +47,21 @@ Pasting a path/URL while in normal launch mode switches into add mode automatica
 |-----|--------|
 | Type | Fuzzy filter favorites |
 | Enter | Launch selected (or save in add mode) |
-| ↑ / ↓ / Tab / Shift+Tab | Move selection (launch mode) |
+| ↑ / ↓ | Move selection (launch mode) |
+| Tab / Shift+Tab | Move selection; on a **folder**, cycle open-as (Explorer / cmd / PowerShell / WSL) |
 | Ctrl+N | Add favorite mode |
-| Tab | Path completion (add mode) |
-| Esc | Clear prompt / cancel add |
+| F2 | Rename highlighted favorite (label only) |
+| F3 | Edit highlighted **program** (path, args, cwd, label) |
+| Tab | Path completion (add mode); next field (edit mode) |
+| Shift+Tab / BackTab | Previous field (edit mode) |
+| Ctrl+Tab | Path completion (edit mode, path/cwd field) |
+| Esc | Clear prompt / cancel add, rename, or edit |
 | Ctrl+R | Reload config |
 | Ctrl+Q / Ctrl+C | Quit |
 
-Builtins: `:help`, `:reload`, `:list`, `:config`, `:add`
+Builtins: `:help`, `:reload`, `:list`, `:config`, `:add`, `:rename`, `:edit`
+
+Program favorites added from a `.lnk` store the resolved executable, args, and working directory — use **F3** to change them without editing `favorites.toml`.
 
 ## Build release
 

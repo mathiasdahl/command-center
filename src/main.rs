@@ -2,10 +2,12 @@ mod add;
 mod app;
 mod cli;
 mod config;
+mod edit;
 mod executor;
 mod fuzzy;
 mod metadata;
 mod path_complete;
+mod usage;
 
 use anyhow::Result;
 use clap::Parser;

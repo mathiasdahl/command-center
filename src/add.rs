@@ -118,9 +118,8 @@ fn build_favorite(raw: &str, opts: &CreateOptions) -> Result<Favorite> {
         return build_from_shortcut(&path, opts);
     }
 
-    let path = path
-        .canonicalize()
-        .with_context(|| format!("path {}", path.display()))?;
+    let path =
+        resolve_existing_path(&path).with_context(|| format!("path {}", path.display()))?;
 
     let label = opts
         .label
@@ -188,7 +187,7 @@ fn build_from_shortcut(lnk_path: &Path, opts: &CreateOptions) -> Result<Favorite
     if !path.exists() {
         bail!("shortcut target does not exist: {}", path.display());
     }
-    path = path.canonicalize().with_context(|| format!("{target}"))?;
+    path = resolve_existing_path(&path).with_context(|| format!("{target}"))?;
 
     let label = opts.label.clone().unwrap_or_else(|| {
         lnk_path
@@ -272,10 +271,63 @@ fn expand_windows_env(s: &str) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Resolve `.` / `..` and symlinks when possible. Windows App Execution Aliases
+/// (e.g. `WindowsApps\wt.exe`) are reparse points that exist but often cannot be
+/// canonicalized (OS error 1920); keep the original path in that case.
+fn resolve_existing_path(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(p) => Ok(p),
+        Err(_) if path.exists() => Ok(path.to_path_buf()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn strip_extended_path_prefix(s: &str) -> String {
     s.strip_prefix(r"\\?\")
         .unwrap_or(s)
         .to_string()
+}
+
+/// Display program args in the edit prompt (quote tokens that contain whitespace).
+pub fn format_windows_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.contains(' ') || a.contains('\t') {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn parse_windows_args(s: &str) -> Vec<String> {
+    split_windows_args(s.trim())
+}
+
+/// Resolve and normalize an executable path for saving a program favorite.
+pub fn resolve_program_executable(s: &str) -> Result<PathBuf> {
+    let path = resolve_filesystem_path(s.trim())?;
+    let path = resolve_existing_path(&path).with_context(|| format!("program path {}", s.trim()))?;
+    if !path.is_file() {
+        bail!("not a file: {}", path.display());
+    }
+    Ok(path)
+}
+
+/// Resolve an optional working directory; empty input means none.
+pub fn resolve_program_cwd(s: &str) -> Result<Option<PathBuf>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let path = resolve_filesystem_path(s)?;
+    let path = resolve_existing_path(&path).with_context(|| format!("working directory {s}"))?;
+    if !path.is_dir() {
+        bail!("not a folder: {}", path.display());
+    }
+    Ok(Some(path))
 }
 
 fn split_windows_args(s: &str) -> Vec<String> {
@@ -336,4 +388,31 @@ fn default_label_from_url(url: &str) -> String {
         .next()
         .unwrap_or("Site")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn shortcut_to_windows_apps_exe_resolves() {
+        let lnk = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default())
+            .join("OneDrive/Desktop/Emacs 30.2 WSL WT - Desktop.lnk");
+        if !lnk.exists() {
+            return;
+        }
+        assert!(preview(lnk.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_apps_alias_survives_resolve() {
+        let wt = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
+            .join("Microsoft/WindowsApps/wt.exe");
+        if !wt.exists() {
+            return;
+        }
+        assert!(resolve_existing_path(&wt).is_ok());
+    }
 }

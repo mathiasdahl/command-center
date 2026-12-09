@@ -1,41 +1,186 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::config::{Favorite, FavoriteKind};
 
-pub fn run_favorite(favorite: &Favorite) -> Result<String> {
-    match &favorite.kind {
-        FavoriteKind::Folder { path } => open_folder(path),
-        FavoriteKind::Url { url } => open_url(url),
-        FavoriteKind::Program { path, args, cwd } => run_program(path, args, cwd.as_ref()),
+/// How to open a folder favorite when the user cycles with Tab in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FolderOpenAs {
+    #[default]
+    Explorer,
+    Cmd,
+    PowerShell,
+    Wsl,
+}
+
+impl FolderOpenAs {
+    pub const ALL: [FolderOpenAs; 4] = [
+        FolderOpenAs::Explorer,
+        FolderOpenAs::Cmd,
+        FolderOpenAs::PowerShell,
+        FolderOpenAs::Wsl,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FolderOpenAs::Explorer => "Explorer",
+            FolderOpenAs::Cmd => "cmd.exe",
+            FolderOpenAs::PowerShell => "PowerShell",
+            FolderOpenAs::Wsl => "WSL",
+        }
     }
-    .map(|_| format!("Launched: {}", favorite.label))
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+pub fn run_favorite(favorite: &Favorite, folder_open: FolderOpenAs) -> Result<String> {
+    let detail = match &favorite.kind {
+        FavoriteKind::Folder { path } => {
+            open_folder(path, folder_open)?;
+            format!(" ({})", folder_open.label())
+        }
+        FavoriteKind::Url { url } => {
+            open_url(url)?;
+            String::new()
+        }
+        FavoriteKind::Program { path, args, cwd } => {
+            run_program(path, args, cwd.as_ref())?;
+            String::new()
+        }
+    };
+    Ok(format!("Launched: {}{detail}", favorite.label))
+}
+
+pub fn open_folder(path: &Path, mode: FolderOpenAs) -> Result<()> {
+    if !path.exists() {
+        bail!("folder does not exist: {}", path.display());
+    }
+    #[cfg(windows)]
+    {
+        open_folder_windows(path, mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .context("failed to open folder")?;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
-fn open_folder(path: &std::path::Path) -> Result<()> {
-    if !path.exists() {
-        bail!("folder does not exist: {}", path.display());
+fn open_folder_windows(path: &Path, mode: FolderOpenAs) -> Result<()> {
+    let path_str = path.to_string_lossy();
+    match mode {
+        FolderOpenAs::Explorer => {
+            Command::new("explorer")
+                .arg(path)
+                .spawn()
+                .context("failed to open folder in Explorer")?;
+        }
+        FolderOpenAs::Cmd => {
+            // `start` opens a new console; spawning cmd directly attaches to CC's terminal.
+            start_in_dir(path_str.as_ref(), "cmd.exe", &["/K"])
+                .context("failed to open cmd.exe in folder")?;
+        }
+        FolderOpenAs::PowerShell => {
+            start_in_dir(path_str.as_ref(), "powershell.exe", &["-NoExit", "-NoLogo"])
+                .context("failed to open PowerShell in folder")?;
+        }
+        FolderOpenAs::Wsl => {
+            open_folder_wsl(path)?;
+        }
     }
-    Command::new("explorer")
-        .arg(path)
-        .spawn()
-        .context("failed to open folder in Explorer")?;
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn open_folder(path: &std::path::Path) -> Result<()> {
-    if !path.exists() {
-        bail!("folder does not exist: {}", path.display());
-    }
-    Command::new("xdg-open")
-        .arg(path)
+/// Run `start "" /D <dir> <program> …` so the shell opens in a new window (Explorer-style).
+#[cfg(windows)]
+fn start_in_dir(dir: &str, program: &str, program_args: &[&str]) -> Result<()> {
+    let mut args = vec!["/C", "start", "", "/D", dir, program];
+    args.extend(program_args);
+    Command::new("cmd")
+        .args(args)
         .spawn()
-        .context("failed to open folder")?;
+        .context("cmd start failed")?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_folder_wsl(path: &Path) -> Result<()> {
+    let path_str = path.to_string_lossy();
+    if try_wsl_cd_windows_path(&path_str).is_ok() {
+        return Ok(());
+    }
+    let wsl_path = windows_path_to_wsl(path)?;
+    let shell_cmd = format!(
+        "cd '{}' && exec \"${{SHELL:-/bin/bash}}\"",
+        escape_bash_single(&wsl_path)
+    );
+    start_in_dir(
+        path_str.as_ref(),
+        "wsl.exe",
+        &["-e", "bash", "-lc", &shell_cmd],
+    )
+    .context("failed to open WSL in folder")?;
+    Ok(())
+}
+
+/// `wsl --cd` accepts Windows paths on current WSL; cheap first attempt.
+#[cfg(windows)]
+fn try_wsl_cd_windows_path(path_str: &str) -> Result<()> {
+    start_in_dir(
+        path_str,
+        "wsl.exe",
+        &[
+            "--cd",
+            path_str,
+            "-e",
+            "bash",
+            "-lc",
+            "exec \"${SHELL:-/bin/bash}\"",
+        ],
+    )
+    .context("wsl --cd failed")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn escape_bash_single(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// `C:\dev\foo` → `/mnt/c/dev/foo`; UNC `\\server\share` → `//server/share`.
+#[cfg(windows)]
+pub fn windows_path_to_wsl(path: &Path) -> Result<String> {
+    let mut s = path.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        return Ok(format!("//{}", rest.replace('\\', "/")));
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() >= 2 && chars[1] == ':' {
+        let drive = chars[0].to_ascii_lowercase();
+        let rest: String = chars[2..].iter().collect();
+        let rest = rest.replace('\\', "/");
+        let rest = rest.strip_prefix('/').unwrap_or(rest.as_str());
+        return Ok(format!("/mnt/{drive}/{rest}"));
+    }
+    bail!("not a Windows drive path: {s}");
 }
 
 #[cfg(windows)]
@@ -56,7 +201,7 @@ fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_program(path: &std::path::Path, args: &[String], cwd: Option<&PathBuf>) -> Result<()> {
+fn run_program(path: &Path, args: &[String], cwd: Option<&PathBuf>) -> Result<()> {
     if !path.exists() {
         bail!("program not found: {}", path.display());
     }
@@ -68,4 +213,30 @@ fn run_program(path: &std::path::Path, args: &[String], cwd: Option<&PathBuf>) -
     cmd.spawn()
         .with_context(|| format!("failed to start {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    #[cfg(windows)]
+    fn wsl_path_drive() {
+        let p = PathBuf::from(r"C:\Users\mathias\prj");
+        assert_eq!(
+            windows_path_to_wsl(&p).unwrap(),
+            "/mnt/c/Users/mathias/prj"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn wsl_path_unc() {
+        let p = PathBuf::from(r"\\server\share\dir");
+        assert_eq!(
+            windows_path_to_wsl(&p).unwrap(),
+            "//server/share/dir"
+        );
+    }
 }

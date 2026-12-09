@@ -16,10 +16,15 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::add::{self, CreateOptions, looks_like_add_target, normalize_pasted};
-use crate::config::{Favorite, FavoritesFile, load_favorites};
-use crate::executor::run_favorite;
+use crate::config::{
+    Favorite, FavoriteKind, FavoritesFile, load_favorites, set_favorite_label,
+    update_favorite_program,
+};
+use crate::edit::{ProgramEditDraft, ProgramEditField};
+use crate::executor::{FolderOpenAs, run_favorite};
 use crate::fuzzy;
 use crate::path_complete;
+use crate::usage::UsageStore;
 
 const MATCH_LIMIT: usize = 12;
 const LOG_LINES: usize = 200;
@@ -28,6 +33,14 @@ const LOG_LINES: usize = 200;
 enum PromptMode {
     Launch,
     Add,
+    Rename,
+    EditProgram,
+}
+
+struct EditProgramState {
+    id: String,
+    field: ProgramEditField,
+    draft: ProgramEditDraft,
 }
 
 pub struct App {
@@ -41,7 +54,14 @@ pub struct App {
     config_path: String,
     list_state: ListState,
     mode: PromptMode,
+    rename_id: Option<String>,
+    edit_program: Option<EditProgramState>,
     tab_cycle: usize,
+    /// Tab cycles this when the highlighted favorite is a folder (launch mode).
+    folder_open_as: FolderOpenAs,
+    /// Favorite index last seen for folder open-as (reset mode when highlight moves).
+    folder_open_for_index: Option<usize>,
+    usage: UsageStore,
 }
 
 impl App {
@@ -50,10 +70,11 @@ impl App {
         let config_path = crate::config::favorites_path()?
             .display()
             .to_string();
-        Ok(Self::from_file(file, config_path))
+        let usage = UsageStore::load()?;
+        Ok(Self::from_file(file, config_path, usage))
     }
 
-    fn from_file(file: FavoritesFile, config_path: String) -> Self {
+    fn from_file(file: FavoritesFile, config_path: String, usage: UsageStore) -> Self {
         let search_haystack = file
             .favorites
             .iter()
@@ -68,14 +89,19 @@ impl App {
             selection: 0,
             log: vec![
                 "Command center ready. Type to fuzzy-match favorites.".into(),
-                "Ctrl+N: add favorite · drop/paste paths, shortcuts, or URLs · Tab completes paths in add mode".into(),
-                "Enter: launch/add · ↑/↓: move (launch) · Esc: clear · Ctrl+R: reload · Ctrl+Q: quit".into(),
+                "Ctrl+N: add · F2: rename · F3: edit program · drop/paste in add mode".into(),
+                "Enter: launch/add · ↑/↓: move · Tab: folder open-as · Esc: clear · Ctrl+R: reload · Ctrl+Q: quit".into(),
             ],
             status: String::new(),
             config_path,
             list_state: ListState::default(),
             mode: PromptMode::Launch,
+            rename_id: None,
+            edit_program: None,
             tab_cycle: 0,
+            folder_open_as: FolderOpenAs::default(),
+            folder_open_for_index: None,
+            usage,
         };
         app.refresh_matches();
         app
@@ -83,16 +109,96 @@ impl App {
 
     fn reload(&mut self) -> Result<()> {
         let file = load_favorites()?;
-        *self = Self::from_file(file, self.config_path.clone());
+        let usage = UsageStore::load()?;
+        *self = Self::from_file(file, self.config_path.clone(), usage);
         self.push_log("Reloaded favorites.toml");
         Ok(())
     }
 
     fn refresh_matches(&mut self) {
-        if self.mode == PromptMode::Launch {
-            self.matches =
-                fuzzy::fuzzy_match(&self.search_haystack, &self.input, MATCH_LIMIT);
-            self.selection = 0;
+        if self.mode != PromptMode::Launch {
+            return;
+        }
+        if self.input.is_empty() {
+            let order = self.usage.sort_indices_by_frecency(&self.favorites);
+            self.matches = fuzzy::matches_from_indices(&order, MATCH_LIMIT);
+        } else {
+            let mut matches =
+                fuzzy::fuzzy_match(&self.search_haystack, &self.input, MATCH_LIMIT * 4);
+            fuzzy::sort_by_frecency(&mut matches, |index| {
+                self.favorites
+                    .get(index)
+                    .map(|f| self.usage.frecency_score(&f.id))
+                    .unwrap_or(0.0)
+            });
+            matches.truncate(MATCH_LIMIT);
+            self.matches = matches;
+        }
+        self.selection = 0;
+        self.sync_folder_open_context();
+    }
+
+    fn selected_favorite_kind(&self) -> Option<&FavoriteKind> {
+        self.selected_favorite_index()
+            .and_then(|idx| self.favorites.get(idx))
+            .map(|f| &f.kind)
+    }
+
+    fn is_folder_selected(&self) -> bool {
+        matches!(
+            self.selected_favorite_kind(),
+            Some(FavoriteKind::Folder { .. })
+        )
+    }
+
+    fn sync_folder_open_context(&mut self) {
+        let idx = self.selected_favorite_index();
+        if !matches!(
+            idx.and_then(|i| self.favorites.get(i).map(|f| &f.kind)),
+            Some(FavoriteKind::Folder { .. })
+        ) {
+            self.folder_open_for_index = None;
+            return;
+        }
+        if self.folder_open_for_index != idx {
+            self.folder_open_for_index = idx;
+            self.folder_open_as = FolderOpenAs::default();
+        }
+    }
+
+    fn cycle_folder_open_as(&mut self, delta: i32) {
+        if !self.is_folder_selected() {
+            return;
+        }
+        self.sync_folder_open_context();
+        self.folder_open_as = if delta < 0 {
+            self.folder_open_as.prev()
+        } else {
+            self.folder_open_as.next()
+        };
+        self.status = format!(
+            "Open folder via {} (Tab / Shift+Tab · Enter)",
+            self.folder_open_as.label()
+        );
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        if self.matches.is_empty() {
+            return;
+        }
+        if delta < 0 {
+            if self.selection > 0 {
+                self.selection -= 1;
+            }
+        } else if self.selection + 1 < self.matches.len() {
+            self.selection += 1;
+        }
+        self.sync_folder_open_context();
+        if self.is_folder_selected() {
+            self.status = format!(
+                "Open folder via {} (Tab / Shift+Tab · Enter)",
+                self.folder_open_as.label()
+            );
         }
     }
 
@@ -113,7 +219,10 @@ impl App {
             self.status = "Add mode (drop/paste or type path, .lnk, or URL)".into();
             return;
         }
-        if self.mode == PromptMode::Add {
+        if self.mode == PromptMode::Add
+            || self.mode == PromptMode::Rename
+            || self.mode == PromptMode::EditProgram
+        {
             self.set_input(normalized);
         } else {
             self.input.push_str(&normalized);
@@ -134,6 +243,170 @@ impl App {
         self.input.clear();
         self.refresh_matches();
         self.status.clear();
+    }
+
+    fn enter_rename_mode(&mut self) {
+        let Some(idx) = self.selected_favorite_index() else {
+            self.status = "Select a favorite to rename".into();
+            return;
+        };
+        let favorite = &self.favorites[idx];
+        self.rename_id = Some(favorite.id.clone());
+        self.mode = PromptMode::Rename;
+        self.tab_cycle = 0;
+        self.input = favorite.label.clone();
+        self.status = format!(
+            "Rename id [{}] (unchanged) · Enter saves · Esc cancels",
+            favorite.id
+        );
+    }
+
+    fn leave_rename_mode(&mut self) {
+        self.mode = PromptMode::Launch;
+        self.rename_id = None;
+        self.tab_cycle = 0;
+        self.input.clear();
+        self.refresh_matches();
+        self.status.clear();
+    }
+
+    fn enter_edit_program_mode(&mut self) {
+        let Some(idx) = self.selected_favorite_index() else {
+            self.status = "Select a program favorite to edit".into();
+            return;
+        };
+        let favorite = self.favorites[idx].clone();
+        let Some(draft) = ProgramEditDraft::from_favorite(&favorite) else {
+            self.status = "Only program favorites can be edited (F3)".into();
+            return;
+        };
+        let id = favorite.id.clone();
+        self.edit_program = Some(EditProgramState {
+            id: id.clone(),
+            field: ProgramEditField::Label,
+            draft,
+        });
+        self.mode = PromptMode::EditProgram;
+        self.tab_cycle = 0;
+        self.edit_load_input_from_draft();
+        self.status = format!(
+            "Edit program [{id}] · Tab/Shift+Tab fields · Ctrl+Tab completes path · Enter saves"
+        );
+    }
+
+    fn leave_edit_program_mode(&mut self) {
+        self.mode = PromptMode::Launch;
+        self.edit_program = None;
+        self.tab_cycle = 0;
+        self.input.clear();
+        self.refresh_matches();
+        self.status.clear();
+    }
+
+    fn edit_sync_input_to_draft(&mut self) {
+        if let Some(edit) = &mut self.edit_program {
+            edit.draft
+                .set_field(edit.field, self.input.clone());
+        }
+    }
+
+    fn edit_load_input_from_draft(&mut self) {
+        if let Some(edit) = &self.edit_program {
+            self.input = edit.draft.field_value(edit.field).to_string();
+        }
+    }
+
+    fn edit_advance_field(&mut self, delta: isize) {
+        self.edit_sync_input_to_draft();
+        if let Some(edit) = &mut self.edit_program {
+            edit.field = edit.field.next(delta);
+        }
+        self.tab_cycle = 0;
+        self.edit_load_input_from_draft();
+    }
+
+    fn edit_path_complete(&mut self) {
+        if !self
+            .edit_program
+            .as_ref()
+            .is_some_and(|e| e.field.uses_path_completion())
+        {
+            return;
+        }
+        if let Some(completed) = path_complete::tab_complete(&self.input, self.tab_cycle) {
+            self.input = completed;
+            self.tab_cycle += 1;
+        }
+    }
+
+    fn submit_edit_program(&mut self) {
+        let Some(mut edit) = self.edit_program.take() else {
+            self.leave_edit_program_mode();
+            return;
+        };
+        edit.draft.set_field(edit.field, self.input.clone());
+        let id = edit.id;
+        let field = edit.field;
+        let draft = edit.draft;
+        match draft.validate() {
+            Ok(validated) => match update_favorite_program(
+                &id,
+                &validated.label,
+                validated.path,
+                validated.args,
+                validated.cwd,
+            ) {
+                Ok(()) => {
+                    let msg = format!("Updated program [{id}]: {}", validated.label);
+                    self.status = msg.clone();
+                    self.push_log(&msg);
+                    let _ = self.reload();
+                    self.leave_edit_program_mode();
+                }
+                Err(e) => {
+                    self.edit_program = Some(EditProgramState { id, field, draft });
+                    self.mode = PromptMode::EditProgram;
+                    self.edit_load_input_from_draft();
+                    let msg = format!("Could not save: {e:#}");
+                    self.status = msg.clone();
+                    self.push_log(&msg);
+                }
+            },
+            Err(e) => {
+                self.edit_program = Some(EditProgramState { id, field, draft });
+                self.mode = PromptMode::EditProgram;
+                self.edit_load_input_from_draft();
+                let msg = format!("Could not save: {e:#}");
+                self.status = msg.clone();
+                self.push_log(&msg);
+            }
+        }
+    }
+
+    fn submit_rename(&mut self) {
+        let Some(id) = self.rename_id.clone() else {
+            self.leave_rename_mode();
+            return;
+        };
+        let label = self.input.trim();
+        if label.is_empty() {
+            self.status = "Label cannot be empty".into();
+            return;
+        }
+        match set_favorite_label(&id, label) {
+            Ok(()) => {
+                let msg = format!("Renamed [{id}] → {label}");
+                self.status = msg.clone();
+                self.push_log(&msg);
+                let _ = self.reload();
+                self.leave_rename_mode();
+            }
+            Err(e) => {
+                let msg = format!("Could not rename: {e:#}");
+                self.status = msg.clone();
+                self.push_log(&msg);
+            }
+        }
     }
 
     fn submit_add(&mut self) {
@@ -180,6 +453,14 @@ impl App {
             self.submit_add();
             return;
         }
+        if self.mode == PromptMode::Rename {
+            self.submit_rename();
+            return;
+        }
+        if self.mode == PromptMode::EditProgram {
+            self.submit_edit_program();
+            return;
+        }
         if self.input.starts_with(':') {
             self.run_builtin();
             return;
@@ -190,8 +471,16 @@ impl App {
             return;
         };
         let favorite = self.favorites[idx].clone();
-        match run_favorite(&favorite) {
+        let folder_open = if matches!(favorite.kind, FavoriteKind::Folder { .. }) {
+            self.folder_open_as
+        } else {
+            FolderOpenAs::default()
+        };
+        match run_favorite(&favorite, folder_open) {
             Ok(msg) => {
+                if let Err(e) = self.usage.record_launch(&favorite.id) {
+                    self.push_log(&format!("Usage stats not saved: {e:#}"));
+                }
                 self.status = msg.clone();
                 self.push_log(&msg);
             }
@@ -224,14 +513,22 @@ impl App {
                 }
             }
             ":help" | ":h" => {
-                self.push_log("Builtins: :reload :list :help :config :add");
+                self.push_log("Builtins: :reload :list :help :config :add :rename :edit");
                 self.push_log(&format!("Config: {}", self.config_path));
-                self.push_log("Ctrl+N or :add — add via paste, drop, or path Tab-complete");
+                self.push_log("Ctrl+N or :add — add · F2 or :rename — label · F3 or :edit — program");
             }
             ":add" | ":a" => {
                 self.enter_add_mode();
                 self.input.clear();
                 self.refresh_matches();
+                return;
+            }
+            ":rename" | ":rn" => {
+                self.enter_rename_mode();
+                return;
+            }
+            ":edit" | ":e" => {
+                self.enter_edit_program_mode();
                 return;
             }
             ":config" => {
@@ -290,9 +587,19 @@ impl App {
                                 self.enter_add_mode();
                                 self.refresh_matches();
                             }
+                            KeyCode::F(2) if self.mode == PromptMode::Launch => {
+                                self.enter_rename_mode();
+                            }
+                            KeyCode::F(3) if self.mode == PromptMode::Launch => {
+                                self.enter_edit_program_mode();
+                            }
                             KeyCode::Esc => {
                                 if self.mode == PromptMode::Add {
                                     self.leave_add_mode();
+                                } else if self.mode == PromptMode::Rename {
+                                    self.leave_rename_mode();
+                                } else if self.mode == PromptMode::EditProgram {
+                                    self.leave_edit_program_mode();
                                 } else {
                                     self.input.clear();
                                     self.refresh_matches();
@@ -305,6 +612,24 @@ impl App {
                                 self.tab_cycle = 0;
                                 self.refresh_matches();
                             }
+                            KeyCode::BackTab if self.mode == PromptMode::EditProgram => {
+                                self.edit_advance_field(-1);
+                            }
+                            KeyCode::Tab
+                                if self.mode == PromptMode::EditProgram
+                                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+                            {
+                                self.edit_advance_field(-1);
+                            }
+                            KeyCode::Tab
+                                if self.mode == PromptMode::EditProgram
+                                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                self.edit_path_complete();
+                            }
+                            KeyCode::Tab if self.mode == PromptMode::EditProgram => {
+                                self.edit_advance_field(1);
+                            }
                             KeyCode::Tab if self.mode == PromptMode::Add => {
                                 if let Some(completed) =
                                     path_complete::tab_complete(&self.input, self.tab_cycle)
@@ -313,25 +638,45 @@ impl App {
                                     self.tab_cycle += 1;
                                 }
                             }
-                            KeyCode::Up | KeyCode::Tab
-                                if self.mode == PromptMode::Launch
-                                    && key.modifiers.is_empty() =>
-                            {
-                                if !self.matches.is_empty() && self.selection > 0 {
-                                    self.selection -= 1;
-                                }
+                            KeyCode::Up if self.mode == PromptMode::Launch => {
+                                self.move_selection(-1);
                             }
-                            KeyCode::Down
-                            | KeyCode::Tab
+                            KeyCode::Down if self.mode == PromptMode::Launch => {
+                                self.move_selection(1);
+                            }
+                            KeyCode::BackTab
                                 if self.mode == PromptMode::Launch
-                                    && (key.modifiers.contains(KeyModifiers::SHIFT)
-                                        || matches!(key.code, KeyCode::Down)) =>
+                                    && self.is_folder_selected() =>
                             {
-                                if !self.matches.is_empty()
-                                    && self.selection + 1 < self.matches.len()
-                                {
-                                    self.selection += 1;
-                                }
+                                self.cycle_folder_open_as(-1);
+                            }
+                            KeyCode::Tab
+                                if self.mode == PromptMode::Launch
+                                    && key.modifiers.contains(KeyModifiers::SHIFT)
+                                    && self.is_folder_selected() =>
+                            {
+                                self.cycle_folder_open_as(-1);
+                            }
+                            KeyCode::Tab
+                                if self.mode == PromptMode::Launch
+                                    && key.modifiers.is_empty()
+                                    && self.is_folder_selected() =>
+                            {
+                                self.cycle_folder_open_as(1);
+                            }
+                            KeyCode::BackTab if self.mode == PromptMode::Launch => {
+                                self.move_selection(-1);
+                            }
+                            KeyCode::Tab
+                                if self.mode == PromptMode::Launch
+                                    && key.modifiers.contains(KeyModifiers::SHIFT) =>
+                            {
+                                self.move_selection(-1);
+                            }
+                            KeyCode::Tab
+                                if self.mode == PromptMode::Launch && key.modifiers.is_empty() =>
+                            {
+                                self.move_selection(1);
                             }
                             KeyCode::Char(c) => {
                                 self.input.push(c);
@@ -399,31 +744,46 @@ impl App {
             self.draw_add_preview(frame, area);
             return;
         }
-
-        let items: Vec<ListItem> = if self.input.is_empty() {
-            self.favorites
-                .iter()
-                .take(MATCH_LIMIT)
-                .map(|f| list_item_for(f, None))
-                .collect()
-        } else {
-            self.matches
-                .iter()
-                .filter_map(|m| {
-                    self.favorites
-                        .get(m.index)
-                        .map(|f| (f, Some(&m.indices)))
-                })
-                .map(|(f, idx)| list_item_for(f, idx))
-                .collect()
-        };
+        if self.mode == PromptMode::Rename {
+            self.draw_rename_preview(frame, area);
+            return;
+        }
+        if self.mode == PromptMode::EditProgram {
+            self.draw_edit_program_preview(frame, area);
+            return;
+        }
 
         let title = if self.input.is_empty() {
-            "Favorites (type to filter)"
+            "Favorites (frecency — type to filter)"
         } else {
             "Matches"
         };
-        let sel = self.selection.min(items.len().saturating_sub(1));
+        let sel = self
+            .selection
+            .min(self.matches.len().saturating_sub(1));
+
+        let items: Vec<ListItem> = self
+            .matches
+            .iter()
+            .enumerate()
+            .filter_map(|(row, m)| {
+                self.favorites.get(m.index).map(|f| {
+                    let highlights = if self.input.is_empty() {
+                        None
+                    } else {
+                        Some(&m.indices)
+                    };
+                    let folder_open = (row == sel)
+                        .then(|| match &f.kind {
+                            FavoriteKind::Folder { .. } => Some(self.folder_open_as),
+                            _ => None,
+                        })
+                        .flatten();
+                    list_item_for(f, highlights, folder_open)
+                })
+            })
+            .collect();
+
         self.list_state.select(if items.is_empty() { None } else { Some(sel) });
 
         let list = List::new(items)
@@ -476,6 +836,81 @@ impl App {
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
+    fn draw_edit_program_preview(&self, frame: &mut Frame, area: Rect) {
+        let mut lines = vec![
+            Line::from("Change label, executable, args, or working directory (same as a .lnk target)."),
+            Line::from("Tab / Shift+Tab: fields · Ctrl+Tab: path completion on path/cwd · Enter saves"),
+        ];
+        if let Some(edit) = &self.edit_program {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("Id: ", Style::default().fg(Color::DarkGray)),
+                Span::raw(edit.id.as_str()),
+            ]));
+            let active = edit.field;
+            for field in [
+                ProgramEditField::Label,
+                ProgramEditField::Path,
+                ProgramEditField::Args,
+                ProgramEditField::Cwd,
+            ] {
+                let value = if field == active {
+                    self.input.as_str()
+                } else {
+                    edit.draft.field_value(field)
+                };
+                let marker = if field == active { "▸ " } else { "  " };
+                let name_style = if field == active {
+                    Style::default().fg(Color::Yellow).bold()
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(marker),
+                    Span::styled(format!("{}: ", field.label()), name_style),
+                    Span::raw(if value.is_empty() && field == ProgramEditField::Cwd {
+                        "(none)".to_string()
+                    } else {
+                        value.to_string()
+                    }),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                active.hint(),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Edit program");
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
+    fn draw_rename_preview(&self, frame: &mut Frame, area: Rect) {
+        let mut lines = vec![
+            Line::from("Edit the display label below. The favorite id stays the same."),
+            Line::from("Enter saves · Esc cancels"),
+        ];
+        if let Some(id) = &self.rename_id {
+            if let Some(fav) = self.favorites.iter().find(|f| f.id == *id) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("Id: ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(id.as_str()),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(fav.subtitle()),
+                ]));
+            }
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Rename favorite");
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
     fn draw_prompt(
         frame: &mut Frame,
         area: Rect,
@@ -483,10 +918,13 @@ impl App {
         status: &str,
         mode: PromptMode,
     ) {
-        let prefix = if mode == PromptMode::Add {
-            Span::styled("+ › ", Style::default().fg(Color::Green).bold())
-        } else {
-            Span::styled("› ", Style::default().fg(Color::Cyan).bold())
+        let prefix = match mode {
+            PromptMode::Add => Span::styled("+ › ", Style::default().fg(Color::Green).bold()),
+            PromptMode::Rename => Span::styled("~ › ", Style::default().fg(Color::Yellow).bold()),
+            PromptMode::EditProgram => {
+                Span::styled("= › ", Style::default().fg(Color::Magenta).bold())
+            }
+            PromptMode::Launch => Span::styled("› ", Style::default().fg(Color::Cyan).bold()),
         };
         let prompt_line = Line::from(vec![
             prefix,
@@ -503,17 +941,22 @@ impl App {
         } else {
             format!(" │ {status}")
         };
-        let title = if mode == PromptMode::Add {
-            format!("Add{status_suffix}")
-        } else {
-            format!("Prompt{status_suffix}")
+        let title = match mode {
+            PromptMode::Add => format!("Add{status_suffix}"),
+            PromptMode::Rename => format!("Rename{status_suffix}"),
+            PromptMode::EditProgram => format!("Edit program{status_suffix}"),
+            PromptMode::Launch => format!("Prompt{status_suffix}"),
         };
         let block = Block::default().borders(Borders::ALL).title(title);
         frame.render_widget(Paragraph::new(prompt_line).block(block), area);
     }
 }
 
-fn list_item_for(favorite: &Favorite, match_indices: Option<&Vec<u32>>) -> ListItem<'static> {
+fn list_item_for(
+    favorite: &Favorite,
+    match_indices: Option<&Vec<u32>>,
+    folder_open: Option<FolderOpenAs>,
+) -> ListItem<'static> {
     let label_line = if let Some(indices) = match_indices {
         highlight_indices(&favorite.label, indices)
     } else {
@@ -527,8 +970,12 @@ fn list_item_for(favorite: &Favorite, match_indices: Option<&Vec<u32>>) -> ListI
             Style::default().fg(Color::DarkGray),
         )));
     }
+    let mut subtitle = favorite.subtitle();
+    if let Some(mode) = folder_open {
+        subtitle.push_str(&format!(" · via {}", mode.label()));
+    }
     lines.push(Line::from(Span::styled(
-        favorite.subtitle(),
+        subtitle,
         Style::default().fg(Color::DarkGray),
     )));
     ListItem::new(lines)

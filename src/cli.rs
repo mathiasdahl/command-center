@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::add::{CreateOptions, create_and_save, persist_favorite};
 use crate::config::{
-    Favorite, FavoriteKind, favorites_path, load_favorites,
+    Favorite, FavoriteKind, favorites_path, load_favorites, set_favorite_label,
 };
 #[derive(Parser)]
 #[command(name = "command-center", about = "Personal command center", version)]
@@ -26,6 +26,13 @@ pub enum Commands {
     /// Print path to favorites.toml
     #[command(name = "config-path")]
     ConfigPath,
+    /// Rename a favorite display label (id is unchanged)
+    Rename {
+        /// Favorite id from `list` (not the display label)
+        id: String,
+        #[arg(short, long)]
+        label: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -77,6 +84,10 @@ pub fn run_command(cli: Cli) -> Result<bool> {
         Commands::List => cmd_list()?,
         Commands::ConfigPath => {
             println!("{}", favorites_path()?.display());
+        }
+        Commands::Rename { id, label } => {
+            set_favorite_label(&id, &label)?;
+            println!("Renamed [{id}] → {label:?}");
         }
         Commands::Add { item } => match item {
             AddItem::Folder {

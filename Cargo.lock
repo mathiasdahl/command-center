@@ -297,6 +297,7 @@ dependencies = [
  "regex",
  "reqwest",
  "serde",
+ "serde_json",
  "slug",
  "toml",
  "unicode-segmentation",
