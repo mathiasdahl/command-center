@@ -10,20 +10,21 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::add::{self, CreateOptions, looks_like_add_target, normalize_pasted};
 use crate::config::{
     Favorite, FavoriteKind, FavoritesFile, load_favorites, set_favorite_label,
-    update_favorite_program,
+    update_favorite_program, update_favorite_shortcut,
 };
-use crate::edit::{ProgramEditDraft, ProgramEditField};
-use crate::executor::{FolderOpenAs, run_favorite};
+use crate::edit::{LaunchEditKind, ProgramEditDraft, ProgramEditField, ValidatedLaunch};
+use crate::executor::{FolderOpenAs, open_favorites_in_editor, run_favorite};
 use crate::fuzzy;
 use crate::path_complete;
+use crate::theme::{self, Theme};
 use crate::usage::UsageStore;
 
 const MATCH_LIMIT: usize = 12;
@@ -41,6 +42,7 @@ struct EditProgramState {
     id: String,
     field: ProgramEditField,
     draft: ProgramEditDraft,
+    launch_kind: LaunchEditKind,
 }
 
 pub struct App {
@@ -63,19 +65,37 @@ pub struct App {
     /// Favorite index last seen for folder open-as (reset mode when highlight moves).
     folder_open_for_index: Option<usize>,
     usage: UsageStore,
+    theme: Theme,
+    theme_name: String,
+    theme_cli_override: Option<String>,
 }
 
 impl App {
-    pub fn new() -> Result<Self> {
+    pub fn new(theme_cli_override: Option<&str>) -> Result<Self> {
         let file = load_favorites()?;
         let config_path = crate::config::favorites_path()?
             .display()
             .to_string();
         let usage = UsageStore::load()?;
-        Ok(Self::from_file(file, config_path, usage))
+        let (theme_name, theme) = theme::load_theme_selection(theme_cli_override)?;
+        Ok(Self::from_parts(
+            file,
+            config_path,
+            usage,
+            theme_name,
+            theme,
+            theme_cli_override.map(str::to_owned),
+        ))
     }
 
-    fn from_file(file: FavoritesFile, config_path: String, usage: UsageStore) -> Self {
+    fn from_parts(
+        file: FavoritesFile,
+        config_path: String,
+        usage: UsageStore,
+        theme_name: String,
+        theme: Theme,
+        theme_cli_override: Option<String>,
+    ) -> Self {
         let search_haystack = file
             .favorites
             .iter()
@@ -91,8 +111,8 @@ impl App {
             selection: 0,
             log: vec![
                 "Command center ready. Type to fuzzy-match favorites.".into(),
-                "Ctrl+N: add · F2: rename · F3: edit program · drop/paste in add mode".into(),
-                "Enter: launch/add · ↑/↓: move · Tab: folder open-as · Esc: clear · Ctrl+R: reload · Ctrl+Q: quit".into(),
+                "Ctrl+N: add · F2: rename · F3: edit program · F4: Notepad config · drop/paste in add mode".into(),
+                "Enter: launch/add · ↑/↓: move · Tab: folder open-as · Esc: clear · Ctrl+R: reload · Ctrl+T: theme · Ctrl+Q: quit".into(),
             ],
             status: String::new(),
             config_path,
@@ -104,17 +124,55 @@ impl App {
             folder_open_as: FolderOpenAs::default(),
             folder_open_for_index: None,
             usage,
+            theme,
+            theme_name,
+            theme_cli_override,
         };
         app.refresh_matches();
         app
     }
 
     fn reload(&mut self) -> Result<()> {
+        let cli_override = self.theme_cli_override.clone();
         let file = load_favorites()?;
         let usage = UsageStore::load()?;
-        *self = Self::from_file(file, self.config_path.clone(), usage);
-        self.push_log("Reloaded favorites.toml");
+        let (theme_name, theme) = theme::load_theme_selection(cli_override.as_deref())?;
+        *self = Self::from_parts(
+            file,
+            self.config_path.clone(),
+            usage,
+            theme_name,
+            theme,
+            cli_override,
+        );
+        self.push_log("Reloaded favorites.toml and settings");
         Ok(())
+    }
+
+    fn apply_theme_id(&mut self, name: &str) -> Result<()> {
+        let theme = theme::resolve_theme(name)?;
+        self.theme_name = name.trim().to_ascii_lowercase();
+        self.theme = theme;
+        if self.theme_cli_override.is_some() {
+            self.push_log(&format!(
+                "Theme: {} (session only — started with --theme)",
+                self.theme_name
+            ));
+        } else {
+            theme::persist_theme_choice(&self.theme_name)?;
+            self.push_log(&format!(
+                "Theme: {} (saved to settings.toml)",
+                self.theme_name
+            ));
+        }
+        Ok(())
+    }
+
+    fn cycle_theme(&mut self) {
+        let next = theme::cycle_theme_id(&self.theme_name);
+        if let Err(e) = self.apply_theme_id(next) {
+            self.push_log(&format!("Theme error: {e:#}"));
+        }
     }
 
     fn refresh_matches(&mut self) {
@@ -323,25 +381,30 @@ impl App {
 
     fn enter_edit_program_mode(&mut self) {
         let Some(idx) = self.selected_favorite_index() else {
-            self.status = "Select a program favorite to edit".into();
+            self.status = "Select a program or shortcut favorite to edit".into();
             return;
         };
         let favorite = self.favorites[idx].clone();
-        let Some(draft) = ProgramEditDraft::from_favorite(&favorite) else {
-            self.status = "Only program favorites can be edited (F3)".into();
+        let Some((draft, launch_kind)) = ProgramEditDraft::from_favorite(&favorite) else {
+            self.status = "Only program and shortcut favorites can be edited (F3)".into();
             return;
         };
         let id = favorite.id.clone();
+        let kind_word = match launch_kind {
+            LaunchEditKind::Program => "program",
+            LaunchEditKind::Shortcut => "shortcut",
+        };
         self.edit_program = Some(EditProgramState {
             id: id.clone(),
             field: ProgramEditField::Label,
             draft,
+            launch_kind,
         });
         self.mode = PromptMode::EditProgram;
         self.tab_cycle = 0;
         self.edit_load_input_from_draft();
         self.status = format!(
-            "Edit program [{id}] · Tab/Shift+Tab fields · Ctrl+Tab completes path · Enter saves"
+            "Edit {kind_word} [{id}] · Tab/Shift+Tab fields · Ctrl+Tab completes path · Enter saves"
         );
     }
 
@@ -370,7 +433,7 @@ impl App {
     fn edit_advance_field(&mut self, delta: isize) {
         self.edit_sync_input_to_draft();
         if let Some(edit) = &mut self.edit_program {
-            edit.field = edit.field.next(delta);
+            edit.field = edit.field.next(delta, edit.launch_kind);
         }
         self.tab_cycle = 0;
         self.edit_load_input_from_draft();
@@ -396,35 +459,55 @@ impl App {
             return;
         };
         edit.draft.set_field(edit.field, self.input.clone());
-        let id = edit.id;
-        let field = edit.field;
-        let draft = edit.draft;
-        match draft.validate() {
-            Ok(validated) => match update_favorite_program(
-                &id,
-                &validated.label,
-                validated.path,
-                validated.args,
-                validated.cwd,
-            ) {
-                Ok(()) => {
-                    let msg = format!("Updated program [{id}]: {}", validated.label);
-                    self.status = msg.clone();
-                    self.push_log(&msg);
-                    let _ = self.reload();
-                    self.leave_edit_program_mode();
+        let EditProgramState {
+            id,
+            field,
+            draft,
+            launch_kind,
+        } = edit;
+        let restore = || EditProgramState {
+            id: id.clone(),
+            field,
+            draft: draft.clone(),
+            launch_kind,
+        };
+        match draft.validate(launch_kind) {
+            Ok(validated) => {
+                let save = match validated {
+                    ValidatedLaunch::Program {
+                        label,
+                        path,
+                        args,
+                        cwd,
+                    } => update_favorite_program(&id, &label, path, args, cwd).map(|()| label),
+                    ValidatedLaunch::Shortcut { label, path } => {
+                        update_favorite_shortcut(&id, &label, path).map(|()| label)
+                    }
+                };
+                match save {
+                    Ok(label) => {
+                        let kind_word = match launch_kind {
+                            LaunchEditKind::Program => "program",
+                            LaunchEditKind::Shortcut => "shortcut",
+                        };
+                        let msg = format!("Updated {kind_word} [{id}]: {label}");
+                        self.status = msg.clone();
+                        self.push_log(&msg);
+                        let _ = self.reload();
+                        self.leave_edit_program_mode();
+                    }
+                    Err(e) => {
+                        self.edit_program = Some(restore());
+                        self.mode = PromptMode::EditProgram;
+                        self.edit_load_input_from_draft();
+                        let msg = format!("Could not save: {e:#}");
+                        self.status = msg.clone();
+                        self.push_log(&msg);
+                    }
                 }
-                Err(e) => {
-                    self.edit_program = Some(EditProgramState { id, field, draft });
-                    self.mode = PromptMode::EditProgram;
-                    self.edit_load_input_from_draft();
-                    let msg = format!("Could not save: {e:#}");
-                    self.status = msg.clone();
-                    self.push_log(&msg);
-                }
-            },
+            }
             Err(e) => {
-                self.edit_program = Some(EditProgramState { id, field, draft });
+                self.edit_program = Some(restore());
                 self.mode = PromptMode::EditProgram;
                 self.edit_load_input_from_draft();
                 let msg = format!("Could not save: {e:#}");
@@ -564,9 +647,27 @@ impl App {
                 }
             }
             ":help" | ":h" => {
-                self.push_log("Builtins: :reload :list :help :config :add :rename :edit");
+                self.push_log(
+                    "Builtins: :reload :list :help :config :notepad :add :rename :edit :theme",
+                );
+                self.push_log(&format!(
+                    "Themes (Ctrl+T cycles): {}",
+                    theme::THEME_IDS.join(", ")
+                ));
                 self.push_log(&format!("Config: {}", self.config_path));
-                self.push_log("Ctrl+N or :add — add · F2 or :rename — label · F3 or :edit — program");
+                self.push_log(
+                    "Ctrl+N or :add — add · F2 or :rename — label · F3 or :edit — program · F4 or :notepad — favorites.toml · Ctrl+T or :theme — colors",
+                );
+            }
+            cmd if cmd == ":theme" || cmd.starts_with(":theme ") => {
+                let name = cmd.strip_prefix(":theme").unwrap_or("").trim();
+                if name.is_empty() {
+                    self.cycle_theme();
+                } else if let Err(e) = self.apply_theme_id(name) {
+                    self.push_log(&format!("Theme error: {e:#}"));
+                }
+                self.clear_input();
+                return;
             }
             ":add" | ":a" => {
                 self.enter_add_mode();
@@ -585,6 +686,10 @@ impl App {
             ":config" => {
                 self.push_log(&format!("{}", self.config_path));
             }
+            ":notepad" | ":np" | ":edit-config" | ":ec" => match open_favorites_in_editor() {
+                Ok(msg) => self.push_log(&msg),
+                Err(e) => self.push_log(&format!("Could not open config: {e:#}")),
+            },
             _ => self.push_log(&format!("Unknown builtin {cmd} (try :help)")),
         }
         self.clear_input();
@@ -638,11 +743,22 @@ impl App {
                                 self.enter_add_mode();
                                 self.refresh_matches();
                             }
+                            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                self.cycle_theme();
+                            }
                             KeyCode::F(2) if self.mode == PromptMode::Launch => {
                                 self.enter_rename_mode();
                             }
                             KeyCode::F(3) if self.mode == PromptMode::Launch => {
                                 self.enter_edit_program_mode();
+                            }
+                            KeyCode::F(4) if self.mode == PromptMode::Launch => {
+                                match open_favorites_in_editor() {
+                                    Ok(msg) => self.push_log(&msg),
+                                    Err(e) => {
+                                        self.push_log(&format!("Could not open config: {e:#}"))
+                                    }
+                                }
                             }
                             KeyCode::Esc => {
                                 if self.mode == PromptMode::Add {
@@ -772,15 +888,15 @@ impl App {
             ])
             .split(area);
 
+        let theme = self.theme.clone();
         let header = Paragraph::new(Line::from(vec![
             Span::styled(" command-center ", Style::default().bold()),
             Span::raw(format!(
-                " · {} favorites · {}",
-                self.favorites.len(),
-                self.config_path
+                " · {} · {} favorites · {}",
+                self.theme_name, self.favorites.len(), self.config_path
             )),
         ]))
-        .block(Block::default().borders(Borders::ALL).title("Dashboard"));
+        .block(theme.block("Dashboard"));
         frame.render_widget(header, chunks[0]);
 
         let main_chunks = Layout::default()
@@ -788,7 +904,7 @@ impl App {
             .constraints([Constraint::Percentage(39), Constraint::Percentage(61)])
             .split(chunks[1]);
 
-        Self::draw_log(frame, main_chunks[0], &self.log);
+        Self::draw_log(frame, main_chunks[0], &self.log, &theme);
         self.draw_suggestions(frame, main_chunks[1]);
         Self::draw_prompt(
             frame,
@@ -797,18 +913,20 @@ impl App {
             self.input_cursor,
             &self.status,
             self.mode,
+            &theme,
         );
     }
 
-    fn draw_log(frame: &mut Frame, area: Rect, log: &[String]) {
+    fn draw_log(frame: &mut Frame, area: Rect, log: &[String], theme: &Theme) {
         let lines: Vec<Line> = log.iter().map(|l| Line::from(l.as_str())).collect();
         let log = Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title("Log"))
+            .block(theme.block("Log"))
             .wrap(Wrap { trim: false });
         frame.render_widget(log, area);
     }
 
     fn draw_suggestions(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = &self.theme;
         if self.mode == PromptMode::Add {
             self.draw_add_preview(frame, area);
             return;
@@ -848,7 +966,7 @@ impl App {
                             _ => None,
                         })
                         .flatten();
-                    list_item_for(f, highlights, folder_open)
+                    list_item_for(f, highlights, folder_open, theme)
                 })
             })
             .collect();
@@ -856,13 +974,14 @@ impl App {
         self.list_state.select(if items.is_empty() { None } else { Some(sel) });
 
         let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)).bold())
+            .block(theme.block(title))
+            .highlight_style(theme.list_highlight)
             .highlight_symbol("▸ ");
         frame.render_stateful_widget(list, area, &mut self.list_state);
     }
 
     fn draw_add_preview(&self, frame: &mut Frame, area: Rect) {
+        let theme = &self.theme;
         let mut lines = vec![
             Line::from("Drop or paste a Windows shortcut (.lnk), folder, program, or URL."),
             Line::from("Tab completes paths · Enter saves · Esc cancels"),
@@ -872,20 +991,20 @@ impl App {
                 Ok(p) => {
                     lines.push(Line::from(""));
                     lines.push(Line::from(vec![
-                        Span::styled("Kind: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("Kind: ", theme.muted_style()),
                         Span::raw(p.kind_label),
                     ]));
                     lines.push(Line::from(vec![
-                        Span::styled("Label: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("Label: ", theme.muted_style()),
                         Span::raw(p.label),
                     ]));
                     lines.push(Line::from(vec![
-                        Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled("Target: ", theme.muted_style()),
                         Span::raw(p.target),
                     ]));
                     if let Some(desc) = p.description {
                         lines.push(Line::from(vec![
-                            Span::styled("Description: ", Style::default().fg(Color::DarkGray)),
+                            Span::styled("Description: ", theme.muted_style()),
                             Span::raw(desc),
                         ]));
                     }
@@ -894,35 +1013,37 @@ impl App {
                     lines.push(Line::from(""));
                     lines.push(Line::from(Span::styled(
                         format!("{e:#}"),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme.warning),
                     )));
                 }
             }
         }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Add favorite");
+        let block = theme.block("Add favorite");
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
     fn draw_edit_program_preview(&self, frame: &mut Frame, area: Rect) {
+        let theme = &self.theme;
+        let intro = match self.edit_program.as_ref().map(|e| e.launch_kind) {
+            Some(LaunchEditKind::Shortcut) => Line::from(
+                "Change label or path to the .lnk file (Windows launches the shortcut as-is).",
+            ),
+            _ => Line::from(
+                "Change label, executable, args, or working directory (same as a .lnk target).",
+            ),
+        };
         let mut lines = vec![
-            Line::from("Change label, executable, args, or working directory (same as a .lnk target)."),
+            intro,
             Line::from("Tab / Shift+Tab: fields · Ctrl+Tab: path completion on path/cwd · Enter saves"),
         ];
         if let Some(edit) = &self.edit_program {
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("Id: ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Id: ", theme.muted_style()),
                 Span::raw(edit.id.as_str()),
             ]));
             let active = edit.field;
-            for field in [
-                ProgramEditField::Label,
-                ProgramEditField::Path,
-                ProgramEditField::Args,
-                ProgramEditField::Cwd,
-            ] {
+            for &field in ProgramEditField::fields_for(edit.launch_kind) {
                 let value = if field == active {
                     self.input.as_str()
                 } else {
@@ -930,9 +1051,9 @@ impl App {
                 };
                 let marker = if field == active { "▸ " } else { "  " };
                 let name_style = if field == active {
-                    Style::default().fg(Color::Yellow).bold()
+                    Style::default().fg(theme.warning).bold()
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    theme.muted_style()
                 };
                 lines.push(Line::from(vec![
                     Span::raw(marker),
@@ -946,17 +1067,20 @@ impl App {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                active.hint(),
-                Style::default().fg(Color::DarkGray),
+                active.hint_for(edit.launch_kind),
+                theme.muted_style(),
             )));
         }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Edit program");
+        let title = match self.edit_program.as_ref().map(|e| e.launch_kind) {
+            Some(LaunchEditKind::Shortcut) => "Edit shortcut",
+            _ => "Edit program",
+        };
+        let block = theme.block(title);
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
     fn draw_rename_preview(&self, frame: &mut Frame, area: Rect) {
+        let theme = &self.theme;
         let mut lines = vec![
             Line::from("Edit the display label below. The favorite id stays the same."),
             Line::from("←/→ move cursor · Enter saves · Esc cancels"),
@@ -965,18 +1089,16 @@ impl App {
             if let Some(fav) = self.favorites.iter().find(|f| f.id == *id) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
-                    Span::styled("Id: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("Id: ", theme.muted_style()),
                     Span::raw(id.as_str()),
                 ]));
                 lines.push(Line::from(vec![
-                    Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("Target: ", theme.muted_style()),
                     Span::raw(fav.subtitle()),
                 ]));
             }
         }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title("Rename favorite");
+        let block = theme.block("Rename favorite");
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
@@ -987,27 +1109,29 @@ impl App {
         input_cursor: usize,
         status: &str,
         mode: PromptMode,
+        theme: &Theme,
     ) {
         let prefix = match mode {
-            PromptMode::Add => Span::styled("+ › ", Style::default().fg(Color::Green).bold()),
-            PromptMode::Rename => Span::styled("~ › ", Style::default().fg(Color::Yellow).bold()),
-            PromptMode::EditProgram => {
-                Span::styled("= › ", Style::default().fg(Color::Magenta).bold())
-            }
-            PromptMode::Launch => Span::styled("› ", Style::default().fg(Color::Cyan).bold()),
+            PromptMode::Add => Span::styled(
+                "+ › ",
+                Style::default().fg(theme.add_prefix).bold(),
+            ),
+            PromptMode::Rename => Span::styled(
+                "~ › ",
+                Style::default().fg(theme.rename_prefix).bold(),
+            ),
+            PromptMode::EditProgram => Span::styled(
+                "= › ",
+                Style::default().fg(theme.edit_prefix).bold(),
+            ),
+            PromptMode::Launch => Span::styled(
+                "› ",
+                Style::default().fg(theme.launch_prefix).bold(),
+            ),
         };
-        let cursor = input_cursor.min(input.chars().count());
-        let byte = char_cursor_byte(input, cursor);
-        let (before, after) = input.split_at(byte);
-        let cursor_style = Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::SLOW_BLINK);
-        let prompt_line = Line::from(vec![
-            prefix,
-            Span::raw(before),
-            Span::styled("█", cursor_style),
-            Span::raw(after),
-        ]);
+        let mut prompt_spans = vec![prefix];
+        prompt_spans.extend(prompt_input_spans(input, input_cursor));
+        let prompt_line = Line::from(prompt_spans);
         let status_suffix = if status.is_empty() {
             String::new()
         } else {
@@ -1019,7 +1143,7 @@ impl App {
             PromptMode::EditProgram => format!("Edit program{status_suffix}"),
             PromptMode::Launch => format!("Prompt{status_suffix}"),
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = theme.block(title);
         frame.render_widget(Paragraph::new(prompt_line).block(block), area);
     }
 }
@@ -1028,29 +1152,53 @@ fn list_item_for(
     favorite: &Favorite,
     match_indices: Option<&Vec<u32>>,
     folder_open: Option<FolderOpenAs>,
+    theme: &Theme,
 ) -> ListItem<'static> {
     let label_line = if let Some(indices) = match_indices {
-        highlight_indices(&favorite.label, indices)
+        highlight_indices(&favorite.label, indices, theme)
     } else {
         Line::from(favorite.label.clone())
     };
 
     let mut lines = vec![label_line];
     if let Some(desc) = &favorite.description {
-        lines.push(Line::from(Span::styled(
-            desc.clone(),
-            Style::default().fg(Color::DarkGray),
-        )));
+        lines.push(Line::from(Span::styled(desc.clone(), theme.muted_style())));
     }
     let mut subtitle = favorite.subtitle();
     if let Some(mode) = folder_open {
         subtitle.push_str(&format!(" · via {}", mode.label()));
     }
-    lines.push(Line::from(Span::styled(
-        subtitle,
-        Style::default().fg(Color::DarkGray),
-    )));
+    lines.push(Line::from(Span::styled(subtitle, theme.muted_style())));
     ListItem::new(lines)
+}
+
+/// Draw input with a block cursor on the next character (reverse video), or on a space at EOL.
+fn prompt_input_spans(input: &str, input_cursor: usize) -> Vec<Span<'static>> {
+    let cursor = input_cursor.min(input.chars().count());
+    let chars: Vec<char> = input.chars().collect();
+    let cell_style = Style::default().add_modifier(Modifier::REVERSED);
+
+    let mut spans = Vec::new();
+    if chars.is_empty() {
+        spans.push(Span::styled(" ".to_string(), cell_style));
+        return spans;
+    }
+
+    let before: String = chars[..cursor].iter().collect();
+    if !before.is_empty() {
+        spans.push(Span::raw(before));
+    }
+
+    if cursor < chars.len() {
+        spans.push(Span::styled(chars[cursor].to_string(), cell_style));
+        let after: String = chars[cursor + 1..].iter().collect();
+        if !after.is_empty() {
+            spans.push(Span::raw(after));
+        }
+    } else {
+        spans.push(Span::styled(" ".to_string(), cell_style));
+    }
+    spans
 }
 
 fn char_cursor_byte(s: &str, char_cursor: usize) -> usize {
@@ -1064,13 +1212,13 @@ fn char_cursor_byte(s: &str, char_cursor: usize) -> usize {
     }
 }
 
-fn highlight_indices(text: &str, indices: &[u32]) -> Line<'static> {
+fn highlight_indices(text: &str, indices: &[u32], theme: &Theme) -> Line<'static> {
     let chars: Vec<char> = text.chars().collect();
     let mut idx_set: std::collections::HashSet<u32> = indices.iter().copied().collect();
     let mut spans = Vec::new();
     for (i, ch) in chars.iter().enumerate() {
         let style = if idx_set.remove(&(i as u32)) {
-            Style::default().bold().fg(Color::Yellow)
+            theme.match_style()
         } else {
             Style::default()
         };

@@ -3,7 +3,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{Favorite, FavoriteKind};
+use crate::config::{Favorite, FavoriteKind, favorites_path};
 
 /// How to open a folder favorite when the user cycles with Tab in the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,6 +43,36 @@ impl FolderOpenAs {
     }
 }
 
+/// Open `favorites.toml` in Notepad on Windows, or the system default handler elsewhere.
+pub fn open_favorites_in_editor() -> Result<String> {
+    let path = favorites_path()?;
+    open_config_in_notepad(&path)?;
+    #[cfg(windows)]
+    let via = "Notepad";
+    #[cfg(not(windows))]
+    let via = "default app";
+    Ok(format!("Opened {} in {via}", path.display()))
+}
+
+fn open_config_in_notepad(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        Command::new("notepad.exe")
+            .arg(path)
+            .spawn()
+            .context("failed to start Notepad")?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .context("failed to open favorites.toml")?;
+        Ok(())
+    }
+}
+
 pub fn run_favorite(favorite: &Favorite, folder_open: FolderOpenAs) -> Result<String> {
     let detail = match &favorite.kind {
         FavoriteKind::Folder { path } => {
@@ -55,6 +85,10 @@ pub fn run_favorite(favorite: &Favorite, folder_open: FolderOpenAs) -> Result<St
         }
         FavoriteKind::Program { path, args, cwd } => {
             run_program(path, args, cwd.as_ref())?;
+            String::new()
+        }
+        FavoriteKind::Shortcut { path } => {
+            open_shortcut(path)?;
             String::new()
         }
     };
@@ -201,16 +235,62 @@ fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Launch a `.lnk` via the shell (Store / UWP shortcuts that do not resolve to an `.exe`).
+#[cfg(windows)]
+fn open_shortcut(lnk: &Path) -> Result<()> {
+    if !lnk.exists() {
+        bail!("shortcut not found: {}", lnk.display());
+    }
+    let lnk_str = lnk.to_string_lossy();
+    let work_dir = lnk
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".into());
+    Command::new("cmd")
+        .args(["/C", "start", "", "/D", work_dir.as_str(), lnk_str.as_ref()])
+        .spawn()
+        .context("failed to open shortcut")?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_shortcut(_lnk: &Path) -> Result<()> {
+    bail!("shortcut favorites are only supported on Windows");
+}
+
 fn run_program(path: &Path, args: &[String], cwd: Option<&PathBuf>) -> Result<()> {
     if !path.exists() {
         bail!("program not found: {}", path.display());
     }
-    let mut cmd = Command::new(path);
-    cmd.args(args);
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
+    #[cfg(windows)]
+    {
+        run_program_windows(path, args, cwd)
     }
-    cmd.spawn()
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(path);
+        cmd.args(args);
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.spawn()
+            .with_context(|| format!("failed to start {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Console-subsystem programs (e.g. `emacs -nw`) must not attach to CC's terminal.
+#[cfg(windows)]
+fn run_program_windows(path: &Path, args: &[String], cwd: Option<&PathBuf>) -> Result<()> {
+    let path_str = path.to_string_lossy();
+    let work_dir = cwd
+        .cloned()
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".into());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    start_in_dir(work_dir.as_str(), path_str.as_ref(), &arg_refs)
         .with_context(|| format!("failed to start {}", path.display()))?;
     Ok(())
 }

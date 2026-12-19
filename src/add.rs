@@ -77,6 +77,7 @@ pub fn preview_from_favorite(favorite: &Favorite) -> AddPreview {
     let (kind_label, target) = match &favorite.kind {
         FavoriteKind::Folder { path } => ("folder", path.display().to_string()),
         FavoriteKind::Program { path, .. } => ("program", path.display().to_string()),
+        FavoriteKind::Shortcut { path } => ("shortcut", path.display().to_string()),
         FavoriteKind::Url { url } => ("url", url.clone()),
     };
     AddPreview {
@@ -175,6 +176,14 @@ fn build_url_favorite(raw: &str, opts: &CreateOptions) -> Result<Favorite> {
 
 #[cfg(windows)]
 fn build_from_shortcut(lnk_path: &Path, opts: &CreateOptions) -> Result<Favorite> {
+    if let Ok(favorite) = try_resolve_shortcut_to_favorite(lnk_path, opts) {
+        return Ok(favorite);
+    }
+    build_shortcut_favorite(lnk_path, opts)
+}
+
+#[cfg(windows)]
+fn try_resolve_shortcut_to_favorite(lnk_path: &Path, opts: &CreateOptions) -> Result<Favorite> {
     use lnk::ShellLink;
     use lnk::encoding::WINDOWS_1252;
 
@@ -202,7 +211,7 @@ fn build_from_shortcut(lnk_path: &Path, opts: &CreateOptions) -> Result<Favorite
         .string_data()
         .command_line_arguments()
         .as_ref()
-        .map(|a| split_windows_args(a))
+        .map(|a| parse_windows_args(a))
         .unwrap_or_default();
 
     let cwd = link
@@ -226,6 +235,34 @@ fn build_from_shortcut(lnk_path: &Path, opts: &CreateOptions) -> Result<Favorite
         label,
         description: opts.description.clone(),
         kind,
+        keywords: vec![],
+    })
+}
+
+#[cfg(windows)]
+fn build_shortcut_favorite(lnk_path: &Path, opts: &CreateOptions) -> Result<Favorite> {
+    let path = resolve_existing_path(lnk_path)
+        .with_context(|| format!("shortcut {}", lnk_path.display()))?;
+    if !path.is_file() {
+        bail!("not a shortcut file: {}", path.display());
+    }
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        bail!("not a .lnk file: {}", path.display());
+    }
+    let label = opts.label.clone().unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .map(String::from)
+            .unwrap_or_else(|| default_label_from_path(&path))
+    });
+    Ok(Favorite {
+        id: String::new(),
+        label,
+        description: opts.description.clone(),
+        kind: FavoriteKind::Shortcut { path },
         keywords: vec![],
     })
 }
@@ -288,22 +325,30 @@ fn strip_extended_path_prefix(s: &str) -> String {
         .to_string()
 }
 
-/// Display program args in the edit prompt (quote tokens that contain whitespace).
+/// Display program args in the edit prompt (Windows quoting rules).
 pub fn format_windows_args(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.contains(' ') || a.contains('\t') {
-                format!("\"{a}\"")
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::win_argv::format_windows_args(args)
 }
 
 pub fn parse_windows_args(s: &str) -> Vec<String> {
-    split_windows_args(s.trim())
+    crate::win_argv::parse_windows_args(s)
+}
+
+/// Resolve a Windows `.lnk` path for saving a shortcut favorite.
+pub fn resolve_shortcut_path(s: &str) -> Result<PathBuf> {
+    let path = resolve_filesystem_path(s.trim())?;
+    let path =
+        resolve_existing_path(&path).with_context(|| format!("shortcut path {}", s.trim()))?;
+    if !path.is_file() {
+        bail!("not a file: {}", path.display());
+    }
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        bail!("not a .lnk shortcut: {}", path.display());
+    }
+    Ok(path)
 }
 
 /// Resolve and normalize an executable path for saving a program favorite.
@@ -328,27 +373,6 @@ pub fn resolve_program_cwd(s: &str) -> Result<Option<PathBuf>> {
         bail!("not a folder: {}", path.display());
     }
     Ok(Some(path))
-}
-
-fn split_windows_args(s: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ' ' | '\t' if !in_quotes => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        args.push(current);
-    }
-    args
 }
 
 fn is_url(s: &str) -> bool {

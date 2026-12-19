@@ -3,13 +3,18 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::add::{CreateOptions, create_and_save, persist_favorite};
+use crate::add::{CreateOptions, create_and_save, persist_favorite, resolve_shortcut_path};
+use crate::executor::open_favorites_in_editor;
 use crate::config::{
     Favorite, FavoriteKind, favorites_path, load_favorites, set_favorite_label,
 };
 #[derive(Parser)]
 #[command(name = "command-center", about = "Personal command center", version)]
 pub struct Cli {
+    /// UI color theme (`dark`, `light`, `dracula`, `gruvbox`, `retro-orange`, `retro-green`; overrides settings.toml)
+    #[arg(long, global = true)]
+    pub theme: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -26,6 +31,9 @@ pub enum Commands {
     /// Print path to favorites.toml
     #[command(name = "config-path")]
     ConfigPath,
+    /// Open favorites.toml in Notepad (Windows) or the default editor
+    #[command(name = "edit-config")]
+    EditConfig,
     /// Rename a favorite display label (id is unchanged)
     Rename {
         /// Favorite id from `list` (not the display label)
@@ -39,6 +47,16 @@ pub enum Commands {
 pub enum AddItem {
     /// Add a folder favorite
     Folder {
+        path: PathBuf,
+        #[arg(short, long)]
+        label: Option<String>,
+        #[arg(short, long)]
+        description: Option<String>,
+        #[arg(short, long)]
+        keywords: Vec<String>,
+    },
+    /// Add a Windows shortcut favorite (`.lnk` launched as-is; for Store / UWP apps)
+    Shortcut {
         path: PathBuf,
         #[arg(short, long)]
         label: Option<String>,
@@ -85,6 +103,9 @@ pub fn run_command(cli: Cli) -> Result<bool> {
         Commands::ConfigPath => {
             println!("{}", favorites_path()?.display());
         }
+        Commands::EditConfig => {
+            println!("{}", open_favorites_in_editor()?);
+        }
         Commands::Rename { id, label } => {
             set_favorite_label(&id, &label)?;
             println!("Renamed [{id}] → {label:?}");
@@ -114,6 +135,24 @@ pub fn run_command(cli: Cli) -> Result<bool> {
                     favorite.keywords = keywords;
                     update_favorite_keywords(&favorite)?;
                 }
+                print_added(&favorite);
+            }
+            AddItem::Shortcut {
+                path,
+                label,
+                description,
+                keywords,
+            } => {
+                let path = resolve_shortcut_path(&path.display().to_string())?;
+                let label = label.unwrap_or_else(|| default_label_from_path(&path));
+                let mut favorite = Favorite {
+                    id: String::new(),
+                    label,
+                    description,
+                    kind: FavoriteKind::Shortcut { path },
+                    keywords,
+                };
+                persist_favorite(&mut favorite)?;
                 print_added(&favorite);
             }
             AddItem::Program {

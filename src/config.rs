@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::win_argv::format_windows_args;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +43,10 @@ pub enum FavoriteKind {
     Url {
         url: String,
     },
+    /// Windows `.lnk` file launched as-is (UWP / shell targets that do not resolve to an `.exe`).
+    Shortcut {
+        path: PathBuf,
+    },
 }
 
 impl Favorite {
@@ -53,6 +59,7 @@ impl Favorite {
         match &self.kind {
             FavoriteKind::Folder { path } => parts.push(path.display().to_string()),
             FavoriteKind::Program { path, .. } => parts.push(path.display().to_string()),
+            FavoriteKind::Shortcut { path } => parts.push(path.display().to_string()),
             FavoriteKind::Url { url } => parts.push(url.clone()),
         }
         parts.join("\n")
@@ -61,7 +68,15 @@ impl Favorite {
     pub fn subtitle(&self) -> String {
         match &self.kind {
             FavoriteKind::Folder { path } => format!("folder · {}", path.display()),
-            FavoriteKind::Program { path, .. } => format!("program · {}", path.display()),
+            FavoriteKind::Program { path, args, .. } => {
+                let mut s = format!("program · {}", path.display());
+                if !args.is_empty() {
+                    s.push_str(" · ");
+                    s.push_str(&format_windows_args(args));
+                }
+                s
+            }
+            FavoriteKind::Shortcut { path } => format!("shortcut · {}", path.display()),
             FavoriteKind::Url { url } => format!("url · {url}"),
         }
     }
@@ -143,6 +158,24 @@ pub fn update_favorite_program(
     }
     slot.label = label.to_string();
     slot.kind = FavoriteKind::Program { path, args, cwd };
+    save_favorites(&path_config, &file)
+}
+
+pub fn update_favorite_shortcut(id: &str, label: &str, path: PathBuf) -> Result<()> {
+    let label = label.trim();
+    if label.is_empty() {
+        bail!("label cannot be empty");
+    }
+    let path_config = favorites_path()?;
+    let mut file = load_favorites()?;
+    let Some(slot) = file.favorites.iter_mut().find(|f| f.id == id) else {
+        bail!("no favorite with id {id:?}");
+    };
+    if !matches!(slot.kind, FavoriteKind::Shortcut { .. }) {
+        bail!("favorite {id:?} is not a shortcut");
+    }
+    slot.label = label.to_string();
+    slot.kind = FavoriteKind::Shortcut { path };
     save_favorites(&path_config, &file)
 }
 
